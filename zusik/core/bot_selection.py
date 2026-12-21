@@ -11,6 +11,107 @@ logger = logging.getLogger(__name__)
 class SelectionMixin:
     """SelectionMixin -- bot.py에서 분리된 관심사 묶음 (TradingBot의 베이스)."""
 
+    @staticmethod
+    def _screen_symbol(stock: dict, market: str) -> str:
+        return stock.get("code", "") if market == "KR" else stock.get("ticker", "")
+
+    def _screening_authority(self) -> str:
+        """감시목록을 실제로 바꿀 단일 선별기 이름."""
+        authority = str((self.config.get("screening", {}) or {}).get(
+            "authority", "auto"
+        )).strip().lower()
+        return authority if authority in ("auto", "llm", "hybrid") else "auto"
+
+    def _screen_session_locked(self, market: str) -> bool:
+        """장중 감시목록 교체를 막아 한 세션 동안 진입 유니버스를 고정한다."""
+        cfg = self.config.get("screening", {}) or {}
+        if not cfg.get("session_lock_enabled", True):
+            return False
+        try:
+            return (bool(self.client.is_market_open()) if market == "KR"
+                    else bool(self.client.is_us_market_open()))
+        except Exception:
+            return True  # 장 상태를 모르면 목록 변경보다 안정성 우선
+
+    def _apply_pending_screened_if_unlocked(self) -> None:
+        """장중 대기시킨 결과를 해당 시장 폐장 후 다음 세션용으로 적용한다."""
+        pending = getattr(self, "_pending_screened_results", {}) or {}
+        if not pending:
+            return
+        ready = {}
+        for market, key in (("KR", "kr"), ("US", "us")):
+            if pending.get(key) and not self._screen_session_locked(market):
+                ready[key] = pending.pop(key)
+        self._pending_screened_results = pending
+        if ready:
+            self._apply_screened_stocks(ready, tag="세션 대기 선별 적용", force=True)
+
+    def _stable_ranked_selection(self, current: list[dict], proposed: list[dict],
+                                 market: str) -> list[dict]:
+        """기존 강세 후보를 유지하고 의미 있게 우수한 신규 후보만 제한 교체한다."""
+        cfg = self.config.get("screening", {}) or {}
+        if not cfg.get("stability_gate_enabled", True):
+            return self._rank_by_relative_strength(proposed, market)
+
+        by_symbol = {}
+        # 신규 메타(reason/screen_score)를 우선하되 기존 종목도 함께 재평가한다.
+        for stock in current:
+            sym = self._screen_symbol(stock, market)
+            if sym:
+                by_symbol[sym] = dict(stock)
+        proposed_symbols = set()
+        for stock in proposed:
+            sym = self._screen_symbol(stock, market)
+            if sym:
+                proposed_symbols.add(sym)
+                merged = dict(by_symbol.get(sym, {}))
+                merged.update(stock)
+                by_symbol[sym] = merged
+
+        ranked = self._rank_by_relative_strength(list(by_symbol.values()), market)
+        if not ranked:
+            return []
+        target_key = "kr_count" if market == "KR" else "us_count"
+        target = max(1, int(cfg.get(target_key, len(proposed) or len(current) or 1)))
+        max_replacements = max(0, int(cfg.get("max_replacements_per_update", 3)))
+        min_gain = float(cfg.get("min_score_improvement", 0.02))
+        old_symbols = {self._screen_symbol(s, market) for s in current}
+
+        eligible_old = [s for s in ranked if self._screen_symbol(s, market) in old_symbols]
+        selected = eligible_old[:target]
+        selected_symbols = {self._screen_symbol(s, market) for s in selected}
+        newcomers = [
+            s for s in ranked
+            if self._screen_symbol(s, market) in proposed_symbols
+            and self._screen_symbol(s, market) not in selected_symbols
+        ]
+
+        # RS 게이트를 통과한 기존 후보가 부족하면 빈 슬롯은 즉시 채운다.
+        while newcomers and len(selected) < target:
+            item = newcomers.pop(0)
+            selected.append(item)
+            selected_symbols.add(self._screen_symbol(item, market))
+
+        replacements = 0
+        while newcomers and selected and replacements < max_replacements:
+            best_new = newcomers[0]
+            worst_old = min(selected, key=lambda s: float(s.get("_selection_score", -999)))
+            new_score = float(best_new.get("_selection_score", -999))
+            old_score = float(worst_old.get("_selection_score", -999))
+            if new_score < old_score + min_gain:
+                break
+            newcomers.pop(0)
+            selected.remove(worst_old)
+            selected.append(best_new)
+            replacements += 1
+
+        order = {self._screen_symbol(s, market): i for i, s in enumerate(ranked)}
+        selected.sort(key=lambda s: order.get(self._screen_symbol(s, market), 10**9))
+        if replacements:
+            logger.info("%s 감시목록 안정화: 점수 +%.3f 이상 신규만 %d종 교체",
+                        market, min_gain, replacements)
+        return selected
+
     def _load_stocks(self):
         """저장된 선별 결과가 있으면 로드, 없으면 config 기본값."""
         if self.screener and self.auto_screen:
@@ -40,6 +141,9 @@ class SelectionMixin:
             알림이 장 닫힌 시간에 날아가던 버그 방지
         """
         if not self.screener or not self.auto_screen:
+            return
+        if self._screening_authority() not in ("llm", "hybrid"):
+            logger.debug("LLM 종목 선별 스킵 — 단일 권위=%s", self._screening_authority())
             return
         if not force and not self.screener.needs_update():
             return
@@ -122,7 +226,7 @@ class SelectionMixin:
                 result["us"] = self.screener.screen_us_stocks(
                     self.us_stocks, performance_summary=perf, max_price_usd=max_usd,
                 )
-            self._apply_screened_stocks(result, tag="종목 선별")
+            self._apply_screened_stocks(result, tag="종목 선별", force=force)
 
             #: 분기 호출(screen_kr/us_stocks)은 selected_stocks.json의
             # last_updated를 갱신하지 않아 needs_update가 매번 True → 2분마다
@@ -148,8 +252,22 @@ class SelectionMixin:
         except Exception:
             return True  # 조회 실패 시 일단 통과
 
-    def _apply_screened_stocks(self, result: dict, tag: str = "종목 교체"):
+    def _apply_screened_stocks(self, result: dict, tag: str = "종목 교체",
+                               force: bool = False):
         """선별 결과를 실제 종목 리스트에 적용 (가격 필터 포함)."""
+        result = dict(result or {})
+        if not force:
+            pending = getattr(self, "_pending_screened_results", {}) or {}
+            for market, key in (("KR", "kr"), ("US", "us")):
+                if result.get(key) and self._screen_session_locked(market):
+                    pending[key] = list(result[key])
+                    result.pop(key, None)
+                    logger.info("%s %s 결과 대기 — 장중 감시목록 고정, 폐장 후 적용",
+                                tag, market)
+            self._pending_screened_results = pending
+        if not result:
+            return
+
         old_kr = {s.get("code", s.get("ticker", "")) for s in self.kr_stocks}
         old_us = {s.get("ticker", "") for s in self.us_stocks}
 
@@ -168,11 +286,12 @@ class SelectionMixin:
             pass
 
         if result.get("kr") and getattr(self, "kr_enabled", True):
-            # RS 게이트: 지수 대비 식은 후보 제거 + 강한 순 정렬
-            self.kr_stocks = self._rank_by_relative_strength(
+            self.kr_stocks = self._stable_ranked_selection(
+                self.kr_stocks,
                 self._filter_derivatives(result["kr"], market="KR"), "KR")
         if result.get("us") and getattr(self, "us_enabled", True):
-            self.us_stocks = self._rank_by_relative_strength(
+            self.us_stocks = self._stable_ranked_selection(
+                self.us_stocks,
                 self._filter_derivatives(result["us"], market="US"), "US")
         self.stocks = self.kr_stocks
 
@@ -201,13 +320,13 @@ class SelectionMixin:
         added_us = new_us - old_us
         removed_us = old_us - new_us
 
-        # 선별 결과가 빈 경우 기본 종목으로 폴백
-        if not self.kr_stocks and getattr(self, "kr_enabled", True):
-            self.kr_stocks = list(self._default_kr)
-            logger.warning("선별 결과 비어있음, KR 기본 종목 유지")
-        if not self.us_stocks and getattr(self, "us_enabled", True):
-            self.us_stocks = list(self._default_us)
-            logger.warning("선별 결과 비어있음, US 기본 종목 유지")
+        # 입력 후보는 있었지만 RS 게이트에서 전부 탈락한 경우 기본 목록을 되살리지 않는다.
+        # 그 폴백이 약한 원본을 다시 매수 유니버스로 넣어 상대강도 필터를 무효화했다.
+        # 보유 종목은 run_kr/run_us에서 별도로 병합하므로 청산 관리는 계속된다.
+        if result.get("kr") and not self.kr_stocks:
+            logger.warning("KR 후보 전원 상대강도 미달 — 신규 진입 후보 없음")
+        if result.get("us") and not self.us_stocks:
+            logger.warning("US 후보 전원 상대강도 미달 — 신규 진입 후보 없음")
 
         if added_kr or removed_kr or added_us or removed_us:
             logger.info("%s — KR +%d/-%d, US +%d/-%d",
@@ -731,6 +850,12 @@ class SelectionMixin:
                         logger.info("대안 종목: %s", alts)
 
         # ── 소액 잔여금 소진: 이 종목이든 다른 종목이든 1주라도 매수 ──
+        # 최근 60일 실측: 일반 진입 +1.87M원 vs 잔금소진 -446k원. 현금 집행은
+        # _cash_deployment_ratio가 고확신 정상 BUY의 크기를 키우는 방식으로 담당한다.
+        # 저품질 우회 주문은 명시 opt-in일 때만 유지한다.
+        if not (self.config.get("cash_deployment", {}) or {}).get(
+                "allow_leftover_orders", True):
+            return
         try:
             bal_final = self.client.get_balance()
             remaining = bal_final["cash"]
@@ -798,8 +923,12 @@ class SelectionMixin:
                             s_qty = remaining // s_price
                             logger.info("잔금 소진: %s %d주 × %s원 매수 (모멘텀 %+.2f)",
                                         sn, s_qty, f"{s_price:,}", mom)
-                            result = self.client.buy_market(sc, s_qty)
+                            result = self._submit_kr_market_buy(sc, s_qty, s_price)
                             if result.get("success"):
+                                s_qty = self._submitted_order_qty(result, s_qty)
+                                if s_qty <= 0:
+                                    logger.warning("잔금 소진 성공 응답에 실제 수량 없음: %s", sn)
+                                    break
                                 # 포지션 상태 기록 — 없으면 본전보호/트레일링이 이 보유를 모름
                                 self.positions.record_buy(sc, sn, s_qty, s_price)
                                 self.tracker.record_buy(sc, sn, s_qty, s_price, False, "잔금 소진 매수")
@@ -929,6 +1058,7 @@ class SelectionMixin:
             recently_sold = set((getattr(self, "_reentry_block", {}) or {}).keys())
             regime_on = bool(sel.get("regime_adaptive", True))
             bear_gate = float(sel.get("regime_bear_gate", 0.40))
+            min_rs = float(sel.get("min_relative_strength", self._RS_DROP_THRESHOLD))
             vol_w = float(sel.get("regime_vol_weight", 1.5))
             rot_on = bool(sel.get("rotation", True))
             rot_pen = float(sel.get("rotation_penalty", 0.03))
@@ -951,7 +1081,7 @@ class SelectionMixin:
                 except Exception:
                     df = None
                 rs = self._compute_rs(df, index_df)
-                if rs < self._RS_DROP_THRESHOLD:
+                if rs < min_rs:
                     logger.info("RS 게이트 제외 (%s %s): 지수 대비 %+.1f%%p — 식은 모멘텀",
                                 market, s.get("name", sym), rs * 100)
                     continue
@@ -964,7 +1094,14 @@ class SelectionMixin:
                 if event_sectors and event_boost and (
                         self.signals.sectors_of(sym, s.get("name", "")) & event_sectors):
                     score += event_boost   # 활성 이벤트 수혜 섹터 → 부스트(이벤트 로테이션)
-                scored.append((score, s))
+                ranked_stock = dict(s)
+                ranked_stock["_relative_strength"] = rs
+                # 자동 스크리너 점수와 RS를 함께 반영하되, 서로 다른 척도가 목록을
+                # 뒤집지 않도록 RS를 주축으로 작은 보너스만 준다.
+                screen_score = float(ranked_stock.get("screen_score", 0.0) or 0.0)
+                score += max(-0.02, min(0.02, screen_score * 0.02))
+                ranked_stock["_selection_score"] = score
+                scored.append((score, ranked_stock))
             scored.sort(key=lambda x: -x[0])
             ranked = [s for _, s in scored] + exempt
             if scored:
@@ -972,7 +1109,13 @@ class SelectionMixin:
                             market, scored[0][1].get("name", ""), len(ranked), len(stocks),
                             bear, "방어(저변동)" if defensive else "모멘텀")
                 return ranked
-            return stocks  # 전부 탈락 시 원본 유지 (과도 필터 방지)
+            if exempt:
+                return exempt
+            # 전부 약하면 현금 유지. 원본 복원은 RS 게이트를 무효화해 지수
+            # 언더퍼폼 종목만 다시 매수 후보로 살리는 fail-open이었다.
+            logger.warning("RS 랭킹 [%s]: %d종 전부 기준(%+.1f%%p) 미달 — 후보 없음",
+                           market, len(stocks), min_rs * 100)
+            return []
         except Exception as e:
             logger.warning("RS 랭킹 실패 (%s): %s — 원본 유지", market, e)
             return stocks
@@ -1189,14 +1332,18 @@ class SelectionMixin:
         return False
 
     def _run_auto_screening(self):
-        """후보 풀 100+종 일일 스크리닝 — Vortex MC 8x 가속 활용.
+        """후보 풀 100+종 주기 스크리닝 — 로컬 가격 데이터로 재랭킹.
 
-        매일 1회 (자정 ~ 장 시작 전 사이) 호출:
+        설정된 시간 간격마다 호출:
           1. KR/US 후보 풀 OHLCV 병렬 fetch
-          2. 각 종목 MC 1만 path × 30일 → P(profit>0)/VaR95/추세 점수
-          3. 상위 N (KR 5종, US 5종) 자동 선정
-          4. self.kr_stocks / self.us_stocks 갱신 + 디스코드 알림
+          2. 설정된 방법(momentum/trend/low_vol/monte_carlo)으로 점수 계산
+          3. 상위 N과 whitelist를 후보로 구성
+          4. 동일한 상대강도 게이트를 거쳐 실제 감시 목록 갱신 + 디스코드 알림
         """
+        self._apply_pending_screened_if_unlocked()
+        if self._screening_authority() not in ("auto", "hybrid"):
+            return
+
         #: 일 1회 → 시간 간격(auto_screen_interval_hours, 기본 4h)으로.
         # 감시종목이 하루종일 고정돼 시장 변동을 반영 못 하던 문제 — 이제 N시간마다 현재
         # MC/모멘텀으로 후보 풀을 재랭킹해 watch list가 시장 흐름을 따라간다.
@@ -1214,10 +1361,15 @@ class SelectionMixin:
             try:
                 from zusik.analysis.auto_screener import (AutoScreener, KR_CANDIDATE_POOL,
                                             US_CANDIDATE_POOL)
-                # Vortex 제거 — 종목 스크리닝은 numpy MC로 일원화.
                 runner = None
                 n_paths = 2000
-                logger.info("자동 스크리닝: numpy MC %d path", n_paths)
+                sel_method = str((self.config.get("screening", {}) or {}).get(
+                    "method", "momentum"
+                )).strip().lower()
+                if sel_method == "monte_carlo":
+                    logger.info("자동 스크리닝: numpy MC %d path", n_paths)
+                else:
+                    logger.info("자동 스크리닝: %s", sel_method)
 
                 screener = AutoScreener(kr_pick=5, us_pick=5)
 
@@ -1244,7 +1396,6 @@ class SelectionMixin:
 
                 import time as _t
                 t0 = _t.time()
-                sel_method = str((self.config.get("screening", {}) or {}).get("method", "monte_carlo"))
                 kr_scored = screener.screen_market(KR_CANDIDATE_POOL, _fetch_kr,
                                                    runner, n_paths=n_paths, method=sel_method)
                 us_scored = screener.screen_market(US_CANDIDATE_POOL, _fetch_us,
@@ -1291,23 +1442,30 @@ class SelectionMixin:
                                               max_price=max_us_price,
                                               min_single_stocks=us_min_single)
 
+                def _screen_metric(row: dict) -> str:
+                    mc = row.get("mc")
+                    if mc:
+                        return (f"score={row['score']:.3f} "
+                                f"P={mc['p_profit']*100:.0f}% "
+                                f"VaR95={mc['var95']*100:+.1f}%")
+                    return f"{row.get('method', sel_method)} score={row['score']:.3f}"
+
                 # 결과 로그
                 logger.info("─ KR 상위 후보 ─")
                 for r in kr_top:
-                    mc = r["mc"]
-                    logger.info("  %s %s: score=%.3f P=%.0f%% VaR95=%+.1f%%",
-                                r["info"][0], r["info"][1], r["score"],
-                                mc["p_profit"] * 100, mc["var95"] * 100)
+                    logger.info("  %s %s: %s", r["info"][0], r["info"][1],
+                                _screen_metric(r))
                 logger.info("─ US 상위 후보 ─")
                 for r in us_top:
-                    mc = r["mc"]
-                    logger.info("  %s %s: score=%.3f P=%.0f%% VaR95=%+.1f%%",
-                                r["info"][0], r["info"][1], r["score"],
-                                mc["p_profit"] * 100, mc["var95"] * 100)
+                    logger.info("  %s %s: %s", r["info"][0], r["info"][1],
+                                _screen_metric(r))
 
-                # watch list 갱신 — 파생ETF 권한 없으면 제거
+                # watch list 후보 구성 — whitelist도 강제 통과가 아닌 '후보'로만 추가한다.
+                # 최종 적용은 _apply_screened_stocks에서 가격/파생/상대강도 게이트를 공통 적용.
+                screened_result = {}
                 if kr_top:
-                    kr_list = [{"code": r["info"][0], "name": r["info"][1]} for r in kr_top]
+                    kr_list = [{"code": r["info"][0], "name": r["info"][1],
+                                "screen_score": float(r.get("score", 0.0))} for r in kr_top]
                     kr_list = self._filter_derivatives(kr_list, market="KR")
                     # blacklist 강제 제외 (사용자 구매 금지 종목)
                     bl_kr = set(screen_cfg.get("blacklist_kr", []) or [])
@@ -1316,7 +1474,7 @@ class SelectionMixin:
                         kr_list = [s for s in kr_list if s["code"] not in bl_kr]
                         if len(kr_list) < before:
                             logger.info("KR blacklist 제외: %s", ", ".join(bl_kr))
-                    # whitelist 강제 편입 — MC 점수 무관, 중복 dedup, blacklist 우선
+                    # whitelist 후보 편입 — 중복 제거·blacklist 우선. RS 미달이면 최종 제외.
                     wl = screen_cfg.get("whitelist_kr", []) or []
                     existing = {s["code"] for s in kr_list}
                     for w in wl:
@@ -1325,12 +1483,13 @@ class SelectionMixin:
                             kr_list.append({"code": code, "name": w.get("name", code)})
                             existing.add(code)
                     if wl:
-                        logger.info("KR whitelist 강제 편입 (%d종): %s",
+                        logger.info("KR whitelist 후보 편입 (%d종, RS 게이트 적용): %s",
                                     len(wl), ", ".join(w.get("name", w.get("code","")) for w in wl))
-                    self.kr_stocks = kr_list
+                    screened_result["kr"] = kr_list
                 if us_top:
                     us_list = [{"ticker": r["info"][0], "name": r["info"][1],
-                                "exchange": r["info"][2]} for r in us_top]
+                                "exchange": r["info"][2],
+                                "screen_score": float(r.get("score", 0.0))} for r in us_top]
                     us_list = self._filter_derivatives(us_list, market="US")
                     wl_us = screen_cfg.get("whitelist_us", []) or []
                     existing_us = {s["ticker"] for s in us_list}
@@ -1341,32 +1500,29 @@ class SelectionMixin:
                                             "exchange": w.get("exchange", "NASD")})
                             existing_us.add(tk)
                     if wl_us:
-                        logger.info("US whitelist 강제 편입 (%d종): %s",
+                        logger.info("US whitelist 후보 편입 (%d종, RS 게이트 적용): %s",
                                     len(wl_us), ", ".join(w.get("name", w.get("ticker","")) for w in wl_us))
-                    self.us_stocks = us_list
+                    screened_result["us"] = us_list
+
+                if screened_result:
+                    self._apply_screened_stocks(screened_result, tag="자동 스크리닝")
 
                 # Discord 알림
                 if self.discord and (kr_top or us_top):
                     try:
-                        msg_lines = ["자동 스크리닝 결과 (Vortex MC 1만 path)"]
+                        msg_lines = [f"자동 스크리닝 결과 ({sel_method})"]
                         if kr_top:
                             msg_lines.append("**KR 상위:**")
                             for r in kr_top[:5]:
-                                m = r["mc"]
                                 msg_lines.append(
                                     f"  {r['info'][1]} ({r['info'][0]}): "
-                                    f"P(수익)={m['p_profit']*100:.0f}%, "
-                                    f"VaR95={m['var95']*100:+.1f}%"
-                                )
+                                    f"{_screen_metric(r)}")
                         if us_top:
                             msg_lines.append("**US 상위:**")
                             for r in us_top[:5]:
-                                m = r["mc"]
                                 msg_lines.append(
                                     f"  {r['info'][1]} ({r['info'][0]}): "
-                                    f"P(수익)={m['p_profit']*100:.0f}%, "
-                                    f"VaR95={m['var95']*100:+.1f}%"
-                                )
+                                    f"{_screen_metric(r)}")
                         self.discord.notify_info("\n".join(msg_lines))
                     except Exception:
                         pass
@@ -1374,4 +1530,3 @@ class SelectionMixin:
                 logger.exception("자동 스크리닝 오류")
 
         threading.Thread(target=_run, daemon=True).start()
-

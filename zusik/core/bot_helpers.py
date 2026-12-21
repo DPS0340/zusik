@@ -240,6 +240,68 @@ class CoreHelpersMixin:
             pass
         return 0
 
+    def _record_buy_with_context(self, code: str, name: str, qty: int, price,
+                                 is_long_term: bool, reason: str,
+                                 entry_context: str = "",
+                                 entry_indicators: dict | None = None,
+                                 entry_analyst_details: dict | None = None):
+        """PortfolioTracker 신·구 시그니처를 모두 지원하는 매수 기록 어댑터.
+
+        실운영 Tracker는 진입 컨텍스트를 원자적으로 저장한다. 오래된 플러그인이나 테스트
+        Tracker가 새 키워드를 모르면 기존 6인자 호출로 폴백한다.
+        """
+        import inspect
+        fn = self.tracker.record_buy
+        try:
+            signature_params = inspect.signature(fn).parameters
+            supports_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in signature_params.values()
+            )
+        except (TypeError, ValueError):
+            signature_params = {}
+            supports_kwargs = False
+        metadata = {
+            "entry_context": entry_context,
+            "entry_indicators": entry_indicators,
+            "entry_analyst_details": entry_analyst_details,
+        }
+        compatible = {
+            key: value for key, value in metadata.items()
+            if supports_kwargs or key in signature_params
+        }
+        return fn(code, name, qty, price, is_long_term, reason, **compatible)
+
+    def _last_entry_context(self, code: str) -> str:
+        """구형 Tracker 호환 진입 컨텍스트 조회."""
+        fn = getattr(self.tracker, "get_last_buy_context", None)
+        if callable(fn):
+            try:
+                return str(fn(code) or "")
+            except Exception:
+                pass
+        return ""
+
+    def _last_entry_indicators(self, code: str) -> dict:
+        fn = getattr(self.tracker, "get_last_buy_indicators", None)
+        if callable(fn):
+            try:
+                value = fn(code)
+                return dict(value) if isinstance(value, dict) else {}
+            except Exception:
+                pass
+        return {}
+
+    def _last_entry_analyst_details(self, code: str) -> dict:
+        fn = getattr(self.tracker, "get_last_buy_analyst_details", None)
+        if callable(fn):
+            try:
+                value = fn(code)
+                return dict(value) if isinstance(value, dict) else {}
+            except Exception:
+                pass
+        return {}
+
     def _get_name(self, code: str) -> str:
         if code not in self._name_cache:
             try:
@@ -441,13 +503,29 @@ class CoreHelpersMixin:
         """MC 매수 게이트. 결과는 self._last_mc_stats에 캐시."""
         if df is None or len(df) < 30 or self._is_inverse(code):
             return True, "인버스/데이터 부족 — 우회"
+        gate_cfg = (self.config.get("risk", {}) or {}).get("mc_buy_gate", {}) or {}
+        if not gate_cfg.get("enabled", True):
+            return True, "MC 게이트 비활성"
         mc = self._compute_mc_stats(df)
         self._last_mc_stats = mc
         from zusik.analysis.bot_money_helpers import mc_buy_gate_decision
-        ok, reason = mc_buy_gate_decision(mc, min_p_profit=0.55, min_var95=-0.15)
+        # 모멘텀/추세 선별 뒤 동일 후보를 MC 55%로 다시 전부 거르는 이중 문턱을 제거한다.
+        # 스크리너 자체가 MC일 때만 엄격 문턱을 유지하고, 그 외 방식은 극단적 음의 기대값과
+        # 꼬리위험만 차단하는 안전망으로 사용한다.
+        method = str((self.config.get("screening", {}) or {}).get(
+            "method", "momentum"
+        )).strip().lower()
+        strict = method == "monte_carlo"
+        p_key = "strict_min_p_profit" if strict else "min_p_profit"
+        v_key = "strict_min_var95" if strict else "min_var95"
+        min_p = float(gate_cfg.get(p_key, 0.55 if strict else 0.40))
+        min_var = float(gate_cfg.get(v_key, -0.15 if strict else -0.18))
+        ok, reason = mc_buy_gate_decision(mc, min_p_profit=min_p, min_var95=min_var)
         if ok and mc:
-            logger.debug("MC OK %s: P(profit>0)=%.0f%%, VaR95=%+.1f%%, %.0fms",
-                         name, mc["p_profit"] * 100, mc["var95"] * 100, mc.get("elapsed_ms", 0))
+            logger.debug("MC OK %s: P(profit>0)=%.0f%% (하한 %.0f%%), "
+                         "VaR95=%+.1f%% (하한 %+.0f%%), %.0fms",
+                         name, mc["p_profit"] * 100, min_p * 100,
+                         mc["var95"] * 100, min_var * 100, mc.get("elapsed_ms", 0))
         return ok, reason
 
     def _apply_hysteresis(self, code: str, signal: str, conf: float) -> tuple[str, str]:
@@ -863,11 +941,15 @@ class CoreHelpersMixin:
         logger.info("핵심주 코어 타깃 탑업: %s 보유 %s < 목표 %s → %d주 매수 (장중 %+.1f%%)",
                     name, f"{int(held_val):,}", f"{int(target):,}", qty, intraday_change * 100)
         try:
-            res = self.client.buy_market(code, qty)
+            res = self._submit_kr_market_buy(code, qty, int(price))
         except Exception as e:
             logger.warning("핵심주 코어 탑업 매수 실패 %s: %s", name, str(e)[:120])
             return False
         if not res or not res.get("success"):
+            return False
+        qty = self._submitted_order_qty(res, qty)
+        if qty <= 0:
+            logger.warning("핵심주 코어 탑업 성공 응답에 실제 수량 없음: %s", name)
             return False
         self.positions.record_buy(code, name, qty, int(price))
         self.tracker.record_buy(code, name, qty, int(price), False, "핵심주 코어 타깃 매수")
@@ -1034,13 +1116,12 @@ class CoreHelpersMixin:
                              symbol: str = "") -> tuple[bool, str]:
         """장전 sentiment + AI 신호(크로스/데일리) 기반 신규 매수 허용 여부.
 
-        whitelist 종목은 sentiment 무관 통과 (사용자 명시 핵심 종목).
         (allow, reason) 반환. 같은 거래일 sentiment 파일이 없거나 오래됐으면 그 레이어는 중립.
         AI 신호는 symbol(종목)이 주어졌을 때만 적용 — 강세는 확신도 하한을 낮추고,
         약세는 하한을 올리거나(min_floor) 매도 판단이면 신규 매수를 차단한다(진입 게이트).
+        whitelist도 같은 게이트를 적용한다. 관심종목이라는 이유만으로 시장 위험회피나
+        종목별 매도 판단을 우회하면, 데이터 기반 선별을 거치지 않은 강제 진입이 된다.
         """
-        if symbol and self._is_whitelist(symbol):
-            return True, "whitelist 우회"
         import json as _json
         # ── 장전 sentiment 레이어 (없거나 stale이면 중립) ──
         avoid_new_buy = False
@@ -1334,11 +1415,14 @@ class CoreHelpersMixin:
         post_market_report 경로의 `_update_equity_curve(deposit_today=…)`(line 3080)는
         tracker를 거쳐 별도 snap 생성 — 두 메서드가 동시에 존재해야 한다.
         """
-        from zusik.storage.portfolio_tracker import EQUITY_CURVE_FILE
+        from zusik.storage.portfolio_tracker import EQUITY_CURVE_FILE, _load_json, _save_json
         if not os.path.exists(EQUITY_CURVE_FILE):
             return
-        with open(EQUITY_CURVE_FILE) as f:
-            curve = json.load(f)
+        # 로드/저장 모두 tracker 공용 경로로 — 이전의 raw open("w") 직접 쓰기가
+        # tracker의 원자 저장과 경합해 파일을 찢던(Extra data 파손) 원인.
+        curve = _load_json(EQUITY_CURVE_FILE)
+        if not isinstance(curve, list):
+            return
         max_eq = max(*(d.get("max_equity", 0) for d in curve), total) if curve else total
         snap["max_equity"] = max_eq
         snap["drawdown_pct"] = round((total - max_eq) / max_eq * 100, 2) if max_eq > 0 else 0
@@ -1346,6 +1430,23 @@ class CoreHelpersMixin:
             curve[-1] = snap
         else:
             curve.append(snap)
-        with open(EQUITY_CURVE_FILE, "w") as f:
-            json.dump(curve, f, ensure_ascii=False, indent=2)
+        _save_json(EQUITY_CURVE_FILE, curve)
+    def _submit_kr_market_buy(self, code: str, qty: int, reference_price: int) -> dict:
+        """브로커별 인터페이스를 보존하며 KR 시장가 매수를 전송한다.
 
+        KIS는 종목별 ``nrcvb_buy_qty`` 사전조회에 기준가격이 필요하므로 전달한다.
+        Toss/Fake 등 기존 브로커는 2-인자 계약을 그대로 사용한다.
+        """
+        if hasattr(self.client, "get_orderable_buy_info"):
+            return self.client.buy_market(code, qty, reference_price=reference_price)
+        return self.client.buy_market(code, qty)
+
+    @staticmethod
+    def _submitted_order_qty(result: dict | None, requested_qty: int) -> int:
+        """브로커가 주문가능수량에 맞춰 감액한 실제 전송 수량."""
+        if not result or not result.get("success"):
+            return 0
+        try:
+            return int(result.get("submitted_qty", requested_qty) or 0)
+        except (TypeError, ValueError):
+            return 0

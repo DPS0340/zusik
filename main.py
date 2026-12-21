@@ -14,7 +14,7 @@ import sys
 
 from dotenv import load_dotenv
 
-# .env를 가장 먼저 로드 — discord_bot 등 모듈이 import 시점에 환경변수를 읽기 때문
+# Discord 명령 권한처럼 모듈 import 시 읽는 값이 있으므로 Zusik import보다 먼저 로드한다.
 _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 load_dotenv(_env_path, override=True)
 
